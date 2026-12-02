@@ -32,7 +32,8 @@ def blank_result():
 def configure_probe_socket(sock, ttl):
     """TODO 1: Set IPv4 TTL and enable the Linux error queue."""
     # TODO 1: complete the function.
-    raise NotImplementedError("TODO 1: configure_probe_socket")
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
+    sock.setsockopt(socket.IPPROTO_IP, IP_RECVERR, 1)
 
 def parse_icmp_error(ancdata):
     """TODO 2: Decode Linux sock_extended_err + offender sockaddr_in.
@@ -41,7 +42,27 @@ def parse_icmp_error(ancdata):
     See `man 7 ip` and `man 7 recvmsg`. Only accept ICMP-origin errors.
     """
     # TODO 2: complete the function.
-    raise NotImplementedError("TODO 2: parse_icmp_error")
+    for level, ctype, data in ancdata:
+        # Only look at the IP_RECVERR message
+        if level != socket.IPPROTO_IP or ctype != IP_RECVERR:
+            continue
+        # Need 16 bytes of extended error + 8 bytes of sockaddr_in
+        if len(data) < 24:
+            continue
+        # = means native byte order, standard sizes (I = 4 bytes, B = 1 byte)
+        _errno, origin, icmp_type, icmp_code, _pad, _info, _data = \
+            struct.unpack_from("=IBBBBII", data, 0)
+        # Ignore errors that did not come from an ICMP message
+        if origin != SO_EE_ORIGIN_ICMP:
+            continue
+        # sockaddr_in starts at byte 16; first 2 bytes are the family
+        (family,) = struct.unpack_from("=H", data, 16)
+        if family != socket.AF_INET:
+            continue
+        # The IPv4 address is bytes 20 to 23
+        ip = socket.inet_ntoa(data[20:24])
+        return {"ip": ip, "icmp_type": icmp_type, "icmp_code": icmp_code}
+    return None
 
 class UDPTracer:
     """Send unprivileged UDP probes and read Linux ICMP socket error queue."""
@@ -100,7 +121,27 @@ class UDPTracer:
          "reached": False, "hops": [{"ttl":1,"probes":[...]}]}
         """
         # TODO 3: implement this function.
-        raise NotImplementedError("TODO 3: trace_destination")
+        dest_ip = socket.gethostbyname(destination)
+        run = {"destination": destination, "dest_ip": dest_ip,
+               "reached": False, "hops": []}
+
+        for ttl in range(1, self.max_hops + 1):
+            # Send every probe for this TTL before deciding anything
+            probes = []
+            for _ in range(self.probes):
+                probes.append(self.send_probe(dest_ip, ttl))
+            run["hops"].append({"ttl": ttl, "probes": probes})
+
+            # Reached only if the DESTINATION sent Port Unreachable
+            for p in probes:
+                if (p["ip"] == dest_ip
+                        and p["icmp_type"] == ICMP_DEST_UNREACHABLE
+                        and p["icmp_code"] == ICMP_PORT_UNREACHABLE):
+                    run["reached"] = True
+            if run["reached"]:
+                break
+
+        return run
 
 
 def summarize_hop(hop):
@@ -109,7 +150,28 @@ def summarize_hop(hop):
     Example: [8ms, timeout, 12ms] -> rate 2/3, median 10ms.
     """
     # TODO 4: complete the function.
-    raise NotImplementedError("TODO 4: summarize_hop")
+    probes = hop["probes"]
+
+    # Unique responding IPs; a set removes duplicates, skip None (timeouts)
+    routers = sorted({p["ip"] for p in probes if p["ip"] is not None})
+
+    # RTTs from successful probes only
+    rtts = [p["rtt_ms"] for p in probes if p["rtt_ms"] is not None]
+
+    probe_count = len(probes)
+    responses = sum(1 for p in probes if p["ip"] is not None)
+    reply_rate = round(responses / probe_count, 3) if probe_count else 0
+
+    return {
+        "ttl": hop["ttl"],
+        "routers": routers,
+        "responses": responses,
+        "probe_count": probe_count,
+        "reply_rate": reply_rate,
+        "min_rtt_ms": min(rtts) if rtts else None,
+        "median_rtt_ms": statistics.median(rtts) if rtts else None,
+        "max_rtt_ms": max(rtts) if rtts else None,
+    }
 
 def compare_destinations(left, right):
     """TODO 5: Compare observed router sets at matching TTL values.
@@ -118,7 +180,59 @@ def compare_destinations(left, right):
     Missing replies are UNKNOWN, not a confirmed routing difference.
     """
     # TODO 5: complete the function.
-    raise NotImplementedError("TODO 5: compare_destinations")
+    # Summarize every hop, keyed by TTL
+    left_hops = {h["ttl"]: summarize_hop(h) for h in left["hops"]}
+    right_hops = {h["ttl"]: summarize_hop(h) for h in right["hops"]}
+    max_ttl = max(list(left_hops) + list(right_hops), default=0)
+
+    per_hop = []
+    prefix = 0
+    still_matching = True
+    first_diff = None
+
+    for ttl in range(1, max_ttl + 1):
+        ls = left_hops.get(ttl)    # None if this side never probed this TTL
+        rs = right_hops.get(ttl)
+        left_ips = set(ls["routers"]) if ls else set()
+        right_ips = set(rs["routers"]) if rs else set()
+
+        # Silence on either side means we have no evidence
+        if left_ips and right_ips:
+            status = "same" if left_ips == right_ips else "different"
+        else:
+            status = "unknown"
+
+        # Median RTT difference, only when both medians exist
+        delta = None
+        if ls and rs and ls["median_rtt_ms"] is not None \
+                and rs["median_rtt_ms"] is not None:
+            delta = round(rs["median_rtt_ms"] - ls["median_rtt_ms"], 3)
+
+        per_hop.append({
+            "ttl": ttl,
+            "left_routers": sorted(left_ips),
+            "right_routers": sorted(right_ips),
+            "status": status,
+            "median_delta_ms": delta,
+        })
+
+        # Prefix: consecutive "same" hops from TTL 1; anything else ends it
+        if still_matching and status == "same":
+            prefix += 1
+        else:
+            still_matching = False
+
+        # First confirmed difference; unknown hops are skipped over
+        if first_diff is None and status == "different":
+            first_diff = ttl
+
+    return {
+        "left": left["destination"],
+        "right": right["destination"],
+        "shared_observed_prefix_hops": prefix,
+        "first_observed_difference_ttl": first_diff,
+        "per_hop": per_hop,
+    }
 
 def print_trace(run):
     print(f"\nDestination: {run['destination']}  [{run['dest_ip']}]")
